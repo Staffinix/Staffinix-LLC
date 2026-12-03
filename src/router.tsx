@@ -11,8 +11,18 @@ const getCspNonce = createIsomorphicFn()
       document.querySelector('meta[property="csp-nonce"]')?.getAttribute("content") ?? undefined,
   );
 
+// Missing rows and denied access will not change on a retry, so show them at once.
+const FINAL_ERROR = /not found|access denied|not authorized|authentication|forbidden/i;
+
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  const message = error instanceof Error ? error.message : "";
+  return failureCount < 3 && !FINAL_ERROR.test(message);
+}
+
 export const getRouter = () => {
-  const queryClient = new QueryClient();
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: shouldRetryQuery } },
+  });
 
   const router = createRouter({
     routeTree,

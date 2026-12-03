@@ -41,3 +41,23 @@ test("maps external HTTP statuses to the public taxonomy", () => {
   assert.equal(toApplicationError({ status: 429, message: "secret" }).code, "RATE_LIMITED");
   assert.equal(toApplicationError({ status: 503, message: "secret" }).code, "DEPENDENCY_ERROR");
 });
+
+test("missing-row messages become 404 and keep their text; other errors stay 500", () => {
+  for (const message of [
+    "Candidate not found",
+    "Requirement not found or access denied",
+    "Tailored resume not found or access denied.",
+  ]) {
+    const mapped = toApplicationError(new Error(message));
+    assert.equal(mapped.code, "NOT_FOUND", message);
+    assert.equal(mapped.status, 404);
+    assert.equal(mapped.message, message);
+  }
+  for (const message of [
+    'relation "x" not found because SELECT failed',
+    "Unable to load requirement: not found",
+    "Candidate not found\nstack",
+  ]) {
+    assert.equal(toApplicationError(new Error(message)).code, "INTERNAL_ERROR", message);
+  }
+});

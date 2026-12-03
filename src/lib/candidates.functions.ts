@@ -23,6 +23,10 @@ import {
   recordValidatedResumeUpload,
 } from "./resume-storage-jobs.server";
 import { validateRequiredCandidateDetails } from "./candidate-required-details";
+import { cached, cacheKeyPart } from "@/lib/cache.server";
+
+/** Short enough that a write from outside a server function is stale for at most this long. */
+const CANDIDATE_CACHE_TTL_SECONDS = 30;
 
 export { createDocumentUpload as createCandidateResumeUpload } from "@/lib/document-upload.functions";
 
@@ -275,157 +279,175 @@ const ListInputSchema = z.object({
 export const listCandidates = createServerFn({ method: "POST" })
   .middleware([requireCandidatesAccess, readOnlyServerFn])
   .validator((input: unknown) => ListInputSchema.parse(input ?? {}))
-  .handler(async ({ data, context }) => {
-    const { supabase } = context;
-    const from = (data.page - 1) * data.page_size;
-    const to = from + data.page_size - 1;
-    const candidateSelect = data.skill
-      ? ("id,first_name,last_name,email,phone,location,current_employer,current_title,primary_technology,visa_status,marketing_types,availability,experience_years,min_rate,max_rate,rate_type,currency,status,created_at,updated_at,created_by,assigned_to,assigned_at,assigned_by,last_submitted_at,last_submitted_by,candidate_skills!inner(skill,is_primary),resumes(candidate_id),submissions(candidate_id,stage,submitted_by,submitted_at,created_at,created_by)" as const)
-      : ("id,first_name,last_name,email,phone,location,current_employer,current_title,primary_technology,visa_status,marketing_types,availability,experience_years,min_rate,max_rate,rate_type,currency,status,created_at,updated_at,created_by,assigned_to,assigned_at,assigned_by,last_submitted_at,last_submitted_by,candidate_skills(skill,is_primary),resumes(candidate_id),submissions(candidate_id,stage,submitted_by,submitted_at,created_at,created_by)" as const);
+  .handler(async ({ data, context }) =>
+    cached(
+      {
+        tenantId: context.tenantId,
+        userId: context.userId,
+        name: `candidates:list:${cacheKeyPart(data)}`,
+        ttlSeconds: CANDIDATE_CACHE_TTL_SECONDS,
+      },
+      async () => {
+        const { supabase } = context;
+        const from = (data.page - 1) * data.page_size;
+        const to = from + data.page_size - 1;
+        const candidateSelect = data.skill
+          ? ("id,first_name,last_name,email,phone,location,current_employer,current_title,primary_technology,visa_status,marketing_types,availability,experience_years,min_rate,max_rate,rate_type,currency,status,created_at,updated_at,created_by,assigned_to,assigned_at,assigned_by,last_submitted_at,last_submitted_by,candidate_skills!inner(skill,is_primary),resumes(candidate_id),submissions(candidate_id,stage,submitted_by,submitted_at,created_at,created_by)" as const)
+          : ("id,first_name,last_name,email,phone,location,current_employer,current_title,primary_technology,visa_status,marketing_types,availability,experience_years,min_rate,max_rate,rate_type,currency,status,created_at,updated_at,created_by,assigned_to,assigned_at,assigned_by,last_submitted_at,last_submitted_by,candidate_skills(skill,is_primary),resumes(candidate_id),submissions(candidate_id,stage,submitted_by,submitted_at,created_at,created_by)" as const);
 
-    let q = supabase
-      .from("candidates")
-      .select(candidateSelect, { count: "exact" })
-      .eq("resumes.is_primary", true);
-    if (data.resume_state === "with") q = q.not("resumes", "is", null);
-    if (data.resume_state === "without") q = q.is("resumes", null);
-    q = data.submission_sort
-      ? q.order("last_submitted_at", {
-          ascending: data.submission_sort === "asc",
-          nullsFirst: false,
-        })
-      : q.order("created_at", { ascending: false });
-    q = q
-      .order("submitted_at", {
-        referencedTable: "submissions",
-        ascending: false,
-        nullsFirst: false,
-      })
-      .order("created_at", { referencedTable: "submissions", ascending: false })
-      .limit(1, { referencedTable: "submissions" })
-      .range(from, to);
+        let q = supabase
+          .from("candidates")
+          .select(candidateSelect, { count: "exact" })
+          .eq("resumes.is_primary", true);
+        if (data.resume_state === "with") q = q.not("resumes", "is", null);
+        if (data.resume_state === "without") q = q.is("resumes", null);
+        q = data.submission_sort
+          ? q.order("last_submitted_at", {
+              ascending: data.submission_sort === "asc",
+              nullsFirst: false,
+            })
+          : q.order("created_at", { ascending: false });
+        q = q
+          .order("submitted_at", {
+            referencedTable: "submissions",
+            ascending: false,
+            nullsFirst: false,
+          })
+          .order("created_at", { referencedTable: "submissions", ascending: false })
+          .limit(1, { referencedTable: "submissions" })
+          .range(from, to);
 
-    if (data.search) {
-      for (const searchGroup of buildCandidateSearchOrGroups(data.search)) {
-        q = q.or(searchGroup);
-      }
-    }
-    if (data.visa?.length) q = q.in("visa_status", data.visa);
-    if (data.availability?.length) q = q.in("availability", data.availability);
-    if (data.status?.length) q = q.in("status", data.status);
-    if (data.location) q = q.ilike("location", `%${data.location}%`);
-    if (data.current_employer) q = q.ilike("current_employer", `%${data.current_employer}%`);
-    if (data.technology) q = q.ilike("primary_technology", `%${data.technology}%`);
-    if (data.assignment_state === "assigned") q = q.not("assigned_to", "is", null);
-    if (data.assignment_state === "unassigned") q = q.is("assigned_to", null);
-    if (data.assigned_to_any?.length) q = q.in("assigned_to", data.assigned_to_any);
-    if (data.assigned_to_me) q = q.eq("assigned_to", context.userId);
-    if (data.submission_state === "submitted") q = q.not("last_submitted_at", "is", null);
-    if (data.submission_state === "unsubmitted") q = q.is("last_submitted_at", null);
-    if (data.min_experience != null) q = q.gte("experience_years", data.min_experience);
-    if (data.max_experience != null) q = q.lte("experience_years", data.max_experience);
+        if (data.search) {
+          for (const searchGroup of buildCandidateSearchOrGroups(data.search)) {
+            q = q.or(searchGroup);
+          }
+        }
+        if (data.visa?.length) q = q.in("visa_status", data.visa);
+        if (data.availability?.length) q = q.in("availability", data.availability);
+        if (data.status?.length) q = q.in("status", data.status);
+        if (data.location) q = q.ilike("location", `%${data.location}%`);
+        if (data.current_employer) q = q.ilike("current_employer", `%${data.current_employer}%`);
+        if (data.technology) q = q.ilike("primary_technology", `%${data.technology}%`);
+        if (data.assignment_state === "assigned") q = q.not("assigned_to", "is", null);
+        if (data.assignment_state === "unassigned") q = q.is("assigned_to", null);
+        if (data.assigned_to_any?.length) q = q.in("assigned_to", data.assigned_to_any);
+        if (data.assigned_to_me) q = q.eq("assigned_to", context.userId);
+        if (data.submission_state === "submitted") q = q.not("last_submitted_at", "is", null);
+        if (data.submission_state === "unsubmitted") q = q.is("last_submitted_at", null);
+        if (data.min_experience != null) q = q.gte("experience_years", data.min_experience);
+        if (data.max_experience != null) q = q.lte("experience_years", data.max_experience);
 
-    if (data.skill) {
-      q = q.ilike("candidate_skills.skill", `%${data.skill}%`);
-    }
+        if (data.skill) {
+          q = q.ilike("candidate_skills.skill", `%${data.skill}%`);
+        }
 
-    const { data: rows, error, count } = await q;
-    if (error) throw new Error(error.message);
+        const { data: rows, error, count } = await q;
+        if (error) throw new Error(error.message);
 
-    const candidateRows = rows ?? [];
-    const profileIds = [
-      ...new Set(
-        candidateRows
-          .flatMap((candidate) => [
-            candidate.created_by,
-            candidate.assigned_to,
-            candidate.submissions[0]?.submitted_by,
-            getCandidateSubmissionAttribution(candidate).userId,
-          ])
-          .filter(Boolean),
-      ),
-    ] as string[];
-    const profilesResult = profileIds.length
-      ? await supabase
-          .from("profiles")
-          .select("id, full_name, email, avatar_url")
-          .in("id", profileIds)
-      : { data: [], error: null };
-    if (profilesResult.error) throw new Error("Unable to resolve assigned recruiters.");
+        const candidateRows = rows ?? [];
+        const profileIds = [
+          ...new Set(
+            candidateRows
+              .flatMap((candidate) => [
+                candidate.created_by,
+                candidate.assigned_to,
+                candidate.submissions[0]?.submitted_by,
+                getCandidateSubmissionAttribution(candidate).userId,
+              ])
+              .filter(Boolean),
+          ),
+        ] as string[];
+        // Recruiters can read only their own profile, so colleagues resolve to a name alone.
+        const [profilesResult, nameById] = await Promise.all([
+          profileIds.length
+            ? supabase
+                .from("profiles")
+                .select("id, full_name, email, avatar_url")
+                .in("id", profileIds)
+            : Promise.resolve({ data: [], error: null }),
+          getTeamMemberNames(supabase, profileIds),
+        ]);
+        if (profilesResult.error) throw new Error("Unable to resolve assigned recruiters.");
+        const profileById = new Map<
+          string,
+          { id: string; full_name: string | null; email: string | null; avatar_url: string | null }
+        >(
+          profileIds.map((id) => [
+            id,
+            { id, full_name: nameById.get(id) ?? null, email: null, avatar_url: null },
+          ]),
+        );
+        for (const profile of profilesResult.data ?? []) profileById.set(profile.id, profile);
 
-    // Recruiters can read only their own profile, so colleagues resolve to a name alone.
-    const nameById = await getTeamMemberNames(supabase, profileIds);
-    const profileById = new Map<
-      string,
-      { id: string; full_name: string | null; email: string | null; avatar_url: string | null }
-    >(
-      profileIds.map((id) => [
-        id,
-        { id, full_name: nameById.get(id) ?? null, email: null, avatar_url: null },
-      ]),
-    );
-    for (const profile of profilesResult.data ?? []) profileById.set(profile.id, profile);
-
-    return {
-      rows: candidateRows.map(({ candidate_skills, resumes, submissions, ...candidate }) => {
-        const attribution = getCandidateSubmissionAttribution({ ...candidate, submissions });
         return {
-          ...candidate,
-          submission_attribution: {
-            kind: attribution.kind,
-            profile: attribution.userId ? (profileById.get(attribution.userId) ?? null) : null,
-          },
-          created_by_name: candidate.created_by
-            ? (profileById.get(candidate.created_by)?.full_name ?? null)
-            : null,
-          assigned_recruiter: candidate.assigned_to
-            ? (profileById.get(candidate.assigned_to) ?? null)
-            : null,
-          latest_submission: submissions[0]
-            ? {
-                ...submissions[0],
-                submitted_by_profile: submissions[0].submitted_by
-                  ? (profileById.get(submissions[0].submitted_by) ?? null)
-                  : null,
-              }
-            : null,
-          top_skills: candidate_skills
-            .slice()
-            .sort((a, b) => Number(b.is_primary) - Number(a.is_primary))
-            .slice(0, 6)
-            .map((candidateSkill) => candidateSkill.skill),
-          has_resume: resumes.length > 0,
+          rows: candidateRows.map(({ candidate_skills, resumes, submissions, ...candidate }) => {
+            const attribution = getCandidateSubmissionAttribution({ ...candidate, submissions });
+            return {
+              ...candidate,
+              submission_attribution: {
+                kind: attribution.kind,
+                profile: attribution.userId ? (profileById.get(attribution.userId) ?? null) : null,
+              },
+              created_by_name: candidate.created_by
+                ? (profileById.get(candidate.created_by)?.full_name ?? null)
+                : null,
+              assigned_recruiter: candidate.assigned_to
+                ? (profileById.get(candidate.assigned_to) ?? null)
+                : null,
+              latest_submission: submissions[0]
+                ? {
+                    ...submissions[0],
+                    submitted_by_profile: submissions[0].submitted_by
+                      ? (profileById.get(submissions[0].submitted_by) ?? null)
+                      : null,
+                  }
+                : null,
+              top_skills: candidate_skills
+                .slice()
+                .sort((a, b) => Number(b.is_primary) - Number(a.is_primary))
+                .slice(0, 6)
+                .map((candidateSkill) => candidateSkill.skill),
+              has_resume: resumes.length > 0,
+            };
+          }),
+          total: count ?? 0,
+          page: data.page,
+          page_size: data.page_size,
         };
-      }),
-      total: count ?? 0,
-      page: data.page,
-      page_size: data.page_size,
-    };
-  });
+      },
+    ),
+  );
 
 // ============ Get one (full profile) ============
 
 export const getCandidate = createServerFn({ method: "POST" })
-  .middleware([requireCandidatesAccess])
+  .middleware([requireCandidatesAccess, readOnlyServerFn])
   .validator((input: unknown) =>
     z
       .object({ id: z.string().uuid(), view: z.enum(["full", "profile"]).default("full") })
       .parse(input),
   )
   .handler(async ({ data, context }) => {
-    const { supabase } = context;
-    const { data: cand, error } = await supabase
-      .from("candidates")
-      .select(
-        "id, created_by, first_name, last_name, email, phone, location, current_title, current_employer, required_job, ready_to_relocate, preferred_location, primary_technology, experience_years, visa_status, marketing_types, availability, status, summary, linkedin_url, github_url, portfolio_url, min_rate, max_rate, rate_type, currency, source, assigned_to, assigned_at, assigned_by, ats_score, ai_notes, created_at, updated_at",
-      )
-      .eq("id", data.id)
-      .maybeSingle();
-    if (error) throw new Error(error.message);
-    if (!cand) throw new Error("Candidate not found");
-
-    const [skills, employment, education, projects, certifications, resumes, versions] =
-      await Promise.all([
+    const load = async () => {
+      const { supabase } = context;
+      // Child rows only need the ID, so they load alongside the candidate row.
+      const [
+        { data: cand, error },
+        skills,
+        employment,
+        education,
+        projects,
+        certifications,
+        resumes,
+        versions,
+      ] = await Promise.all([
+        supabase
+          .from("candidates")
+          .select(
+            "id, created_by, first_name, last_name, email, phone, location, current_title, current_employer, required_job, ready_to_relocate, preferred_location, primary_technology, experience_years, visa_status, marketing_types, availability, status, summary, linkedin_url, github_url, portfolio_url, min_rate, max_rate, rate_type, currency, source, assigned_to, assigned_at, assigned_by, ats_score, ai_notes, created_at, updated_at",
+          )
+          .eq("id", data.id)
+          .maybeSingle(),
         supabase
           .from("candidate_skills")
           .select("id, candidate_id, skill, years, is_primary, created_at")
@@ -484,43 +506,59 @@ export const getCandidate = createServerFn({ method: "POST" })
               .limit(100),
       ]);
 
-    const childQueries = [
-      ["candidate_skills", skills.error],
-      ["candidate_employment", employment.error],
-      ["candidate_education", education.error],
-      ["candidate_projects", projects.error],
-      ["candidate_certifications", certifications.error],
-      ["resumes", resumes.error],
-      ["resume_versions", versions.error],
-    ] as const;
+      if (error) throw new Error(error.message);
+      if (!cand) throw new Error("Candidate not found");
 
-    for (const [table, error] of childQueries) {
-      if (error) {
-        throw new Error(`Failed to load ${table}: ${error.message}`);
+      const childQueries = [
+        ["candidate_skills", skills.error],
+        ["candidate_employment", employment.error],
+        ["candidate_education", education.error],
+        ["candidate_projects", projects.error],
+        ["candidate_certifications", certifications.error],
+        ["resumes", resumes.error],
+        ["resume_versions", versions.error],
+      ] as const;
+
+      for (const [table, error] of childQueries) {
+        if (error) {
+          throw new Error(`Failed to load ${table}: ${error.message}`);
+        }
       }
-    }
 
-    const creatorNames = cand.created_by
-      ? await getTeamMemberNames(supabase, [cand.created_by])
-      : new Map<string, string>();
+      const creatorNames = cand.created_by
+        ? await getTeamMemberNames(supabase, [cand.created_by])
+        : new Map<string, string>();
 
-    return {
-      ...cand,
-      created_by_name: cand.created_by ? (creatorNames.get(cand.created_by) ?? null) : null,
-      skills: skills.data ?? [],
-      employment: employment.data ?? [],
-      education: education.data ?? [],
-      projects: projects.data ?? [],
-      certifications: certifications.data ?? [],
-      resumes: (resumes.data ?? []).map((resume) => ({
-        ...resume,
-        extracted_text:
-          "extracted_text" in resume && typeof resume.extracted_text === "string"
-            ? resume.extracted_text
-            : null,
-      })),
-      versions: versions.data ?? [],
+      return {
+        ...cand,
+        created_by_name: cand.created_by ? (creatorNames.get(cand.created_by) ?? null) : null,
+        skills: skills.data ?? [],
+        employment: employment.data ?? [],
+        education: education.data ?? [],
+        projects: projects.data ?? [],
+        certifications: certifications.data ?? [],
+        resumes: (resumes.data ?? []).map((resume) => ({
+          ...resume,
+          extracted_text:
+            "extracted_text" in resume && typeof resume.extracted_text === "string"
+              ? resume.extracted_text
+              : null,
+        })),
+        versions: versions.data ?? [],
+      };
     };
+    // The full view carries resume text and tailoring history, so only the profile view is cached.
+    return data.view === "profile"
+      ? cached(
+          {
+            tenantId: context.tenantId,
+            userId: context.userId,
+            name: `candidates:profile:${data.id}`,
+            ttlSeconds: CANDIDATE_CACHE_TTL_SECONDS,
+          },
+          load,
+        )
+      : load();
   });
 
 // ============ Create / update / delete ============

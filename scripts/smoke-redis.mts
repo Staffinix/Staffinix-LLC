@@ -1,5 +1,6 @@
 // Real-Redis integration check for src/lib/cache.server.ts.
 // Usage: npm run redis:up && REDIS_URL=redis://127.0.0.1:6379 npm run test:cache:integration
+// Upstash: UPSTASH_REDIS_REST_URL=... UPSTASH_REDIS_REST_TOKEN=... npm run test:cache:integration
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -7,7 +8,10 @@ import { randomUUID } from "node:crypto";
 for (const path of [".env.local", ".env"]) {
   if (existsSync(path)) process.loadEnvFile(path);
 }
-assert.ok(process.env.REDIS_URL, "REDIS_URL is required for the Redis integration check");
+assert.ok(
+  process.env.REDIS_URL || process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL,
+  "REDIS_URL or Upstash REST settings are required for the Redis integration check",
+);
 
 const { cached, getCacheStats, invalidateTenantCache } = await import("../src/lib/cache.server.ts");
 

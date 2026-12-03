@@ -109,8 +109,8 @@ export interface SupabaseAuthContext {
  * parameters, x-user-id headers, localStorage, arbitrary cookies, or hardcoded
  * IDs and emails.
  *
- * Two sequential round trips: Supabase Auth validates the token, then the
- * profile and role assignments are read in parallel.
+ * One round trip: Supabase Auth validates the token while the profile and role
+ * assignments are read in parallel.
  */
 export async function authenticateRequest(request: Request): Promise<SupabaseAuthContext> {
   const accessToken = extractAccessToken(request);
@@ -124,43 +124,48 @@ export async function authenticateRequest(request: Request): Promise<SupabaseAut
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
 
-  // Supabase Auth checks the signature, expiry and that the session still exists.
-  // Invalid token or no user = reject. NEVER continue with a default user.
-  const {
-    data: { user },
-    error: userError,
-  } = await supabase.auth.getUser(accessToken);
-
-  if (userError) {
-    throw new UnauthorizedError("Invalid or expired authentication token.");
-  }
-  if (!user?.id) {
-    throw new UnauthorizedError("Authenticated user could not be resolved.");
-  }
-
-  // getUser just accepted this exact token, so its claims can be read without a
-  // second verification round trip (supabase-js getClaims does the same after
-  // its own getUser fallback).
+  // The token's subject is read before Auth answers so the profile and role reads
+  // can run alongside it. Nothing is trusted until Auth accepts the token: the
+  // reads go through PostgREST, which verifies the same token itself, and their
+  // results are discarded unless getUser confirms this exact user.
   let claims: JwtPayload;
   try {
     claims = decodeJwtPayload(accessToken);
   } catch {
     throw new UnauthorizedError("Unable to validate authentication claims.");
   }
-  if (typeof claims.sub !== "string" || claims.sub !== user.id) {
+  if (typeof claims.sub !== "string" || !claims.sub) {
     throw new UnauthorizedError("Invalid authentication identity.");
   }
+  const subject = claims.sub;
 
-  const userId = user.id;
   const [
+    {
+      data: { user },
+      error: userError,
+    },
     { data: profile, error: profileError },
     { data: assignedRoles, error: rolesError },
     { data: platform, error: platformError },
   ] = await Promise.all([
-    supabase.from("profiles").select("is_active, tenant_id").eq("id", userId).maybeSingle(),
-    supabase.from("user_roles").select("role").eq("user_id", userId),
-    supabase.from("platform_admins").select("role").eq("user_id", userId).maybeSingle(),
+    // Supabase Auth checks the signature, expiry and that the session still exists.
+    supabase.auth.getUser(accessToken),
+    supabase.from("profiles").select("is_active, tenant_id").eq("id", subject).maybeSingle(),
+    supabase.from("user_roles").select("role").eq("user_id", subject),
+    supabase.from("platform_admins").select("role").eq("user_id", subject).maybeSingle(),
   ]);
+
+  // Invalid token or no user = reject. NEVER continue with a default user.
+  if (userError) {
+    throw new UnauthorizedError("Invalid or expired authentication token.");
+  }
+  if (!user?.id) {
+    throw new UnauthorizedError("Authenticated user could not be resolved.");
+  }
+  if (subject !== user.id) {
+    throw new UnauthorizedError("Invalid authentication identity.");
+  }
+  const userId = user.id;
 
   if (profileError || profile?.is_active !== true) {
     throw new ForbiddenError("This account is inactive or is not authorized for the application.");

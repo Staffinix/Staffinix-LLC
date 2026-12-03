@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireRequirementsAccess } from "@/integrations/supabase/auth-middleware";
 import { readOnlyServerFn } from "@/integrations/supabase/auth-middleware";
+import { cached, cacheKeyPart } from "@/lib/cache.server";
 import { z } from "zod";
 import { getTeamMemberNames } from "@/lib/team-member-names";
 import { RequiredRequirementDetailsSchema } from "./requirement-form-validation";
@@ -14,6 +15,9 @@ import {
 import { processDocumentForExtraction } from "@/lib/document-processing.server";
 import { runWithAiUsageGuard } from "@/lib/ai-usage.server";
 import { UsRequisitionLocationSchema, UsRequisitionCurrencySchema } from "./us-requisition";
+
+/** Short enough that a requirement created by the mail sync is stale for at most this long. */
+const REQUIREMENT_CACHE_TTL_SECONDS = 30;
 
 // ------------- shared schemas -------------
 
@@ -71,158 +75,180 @@ const ListInputSchema = z.object({
 export const listRequirements = createServerFn({ method: "POST" })
   .middleware([requireRequirementsAccess, readOnlyServerFn])
   .validator((input: unknown) => ListInputSchema.parse(input ?? {}))
-  .handler(async ({ data, context }) => {
-    const { supabase } = context;
-    const from = (data.page - 1) * data.page_size;
-    const to = from + data.page_size - 1;
+  .handler(async ({ data, context }) =>
+    cached(
+      {
+        tenantId: context.tenantId,
+        userId: context.userId,
+        name: `requirements:list:${cacheKeyPart(data)}`,
+        ttlSeconds: REQUIREMENT_CACHE_TTL_SECONDS,
+      },
+      async () => {
+        const { supabase } = context;
+        const from = (data.page - 1) * data.page_size;
+        const to = from + data.page_size - 1;
 
-    let q = supabase
-      .from("requirements")
-      .select(
-        "id, title, status, priority, location, work_mode, primary_technology, rate_min, rate_max, rate_type, currency, visa_types, min_experience_years, max_experience_years, duration, source, source_email_sender_name, source_email_sender_address, created_at, updated_at, assigned_to, created_by, client_id, vendor_id",
-        { count: "exact" },
-      )
-      .order("created_at", { ascending: false })
-      .range(from, to);
+        let q = supabase
+          .from("requirements")
+          .select(
+            "id, title, status, priority, location, work_mode, primary_technology, rate_min, rate_max, rate_type, currency, visa_types, min_experience_years, max_experience_years, duration, source, source_email_sender_name, source_email_sender_address, created_at, updated_at, assigned_to, created_by, client_id, vendor_id",
+            { count: "exact" },
+          )
+          .order("created_at", { ascending: false })
+          .range(from, to);
 
-    if (data.search) q = q.ilike("title", `%${data.search}%`);
-    if (data.status?.length) q = q.in("status", data.status);
-    if (data.priority?.length) q = q.in("priority", data.priority);
-    if (data.client_id) q = q.eq("client_id", data.client_id);
-    if (data.assigned_to === null) q = q.is("assigned_to", null);
-    else if (data.assigned_to) q = q.eq("assigned_to", data.assigned_to);
+        if (data.search) q = q.ilike("title", `%${data.search}%`);
+        if (data.status?.length) q = q.in("status", data.status);
+        if (data.priority?.length) q = q.in("priority", data.priority);
+        if (data.client_id) q = q.eq("client_id", data.client_id);
+        if (data.assigned_to === null) q = q.is("assigned_to", null);
+        else if (data.assigned_to) q = q.eq("assigned_to", data.assigned_to);
 
-    const { data: rows, error, count } = await q;
+        const { data: rows, error, count } = await q;
 
-    if (error) throw new Error(`Unable to load requirements: ${error.message}`);
+        if (error) throw new Error(`Unable to load requirements: ${error.message}`);
 
-    // Enrich with client/vendor/assignee names in a single admin-free lookup.
-    const clientIds = Array.from(
-      new Set(rows?.map((r) => r.client_id).filter(Boolean) as string[]),
-    );
-    const vendorIds = Array.from(
-      new Set(rows?.map((r) => r.vendor_id).filter(Boolean) as string[]),
-    );
-    const userIds = Array.from(
-      new Set([
-        ...(rows?.map((r) => r.assigned_to).filter(Boolean) as string[]),
-        ...(rows?.map((r) => r.created_by).filter(Boolean) as string[]),
-      ]),
-    );
+        // Enrich with client/vendor/assignee names in a single admin-free lookup.
+        const clientIds = Array.from(
+          new Set(rows?.map((r) => r.client_id).filter(Boolean) as string[]),
+        );
+        const vendorIds = Array.from(
+          new Set(rows?.map((r) => r.vendor_id).filter(Boolean) as string[]),
+        );
+        const userIds = Array.from(
+          new Set([
+            ...(rows?.map((r) => r.assigned_to).filter(Boolean) as string[]),
+            ...(rows?.map((r) => r.created_by).filter(Boolean) as string[]),
+          ]),
+        );
 
-    const [clients, vendors, profiles] = await Promise.all([
-      clientIds.length
-        ? supabase.from("clients").select("id, name").in("id", clientIds)
-        : Promise.resolve({ data: [] as { id: string; name: string }[], error: null }),
-      vendorIds.length
-        ? supabase.from("vendors").select("id, name").in("id", vendorIds)
-        : Promise.resolve({ data: [] as { id: string; name: string }[], error: null }),
-      userIds.length
-        ? supabase.from("profiles").select("id, full_name, email").in("id", userIds)
-        : Promise.resolve({
-            data: [] as { id: string; full_name: string | null; email: string }[],
-            error: null,
-          }),
-    ]);
+        const [clients, vendors, profiles] = await Promise.all([
+          clientIds.length
+            ? supabase.from("clients").select("id, name").in("id", clientIds)
+            : Promise.resolve({ data: [] as { id: string; name: string }[], error: null }),
+          vendorIds.length
+            ? supabase.from("vendors").select("id, name").in("id", vendorIds)
+            : Promise.resolve({ data: [] as { id: string; name: string }[], error: null }),
+          userIds.length
+            ? supabase.from("profiles").select("id, full_name, email").in("id", userIds)
+            : Promise.resolve({
+                data: [] as { id: string; full_name: string | null; email: string }[],
+                error: null,
+              }),
+        ]);
 
-    const clientMap = new Map(clients.data?.map((c) => [c.id, c.name]));
-    const vendorMap = new Map(vendors.data?.map((v) => [v.id, v.name]));
-    const profileMap = new Map(profiles.data?.map((p) => [p.id, p]));
-    const nameMap = await getTeamMemberNames(supabase, userIds);
+        const clientMap = new Map(clients.data?.map((c) => [c.id, c.name]));
+        const vendorMap = new Map(vendors.data?.map((v) => [v.id, v.name]));
+        const profileMap = new Map(profiles.data?.map((p) => [p.id, p]));
+        const nameMap = await getTeamMemberNames(supabase, userIds);
 
-    return {
-      rows: (rows ?? []).map((r) => ({
-        ...r,
-        client_name: r.client_id ? (clientMap.get(r.client_id) ?? null) : null,
-        vendor_name: r.vendor_id ? (vendorMap.get(r.vendor_id) ?? null) : null,
-        assignee: r.assigned_to
-          ? {
-              id: r.assigned_to,
-              full_name:
-                nameMap.get(r.assigned_to) ?? profileMap.get(r.assigned_to)?.full_name ?? null,
-              email: profileMap.get(r.assigned_to)?.email ?? null,
-            }
-          : null,
-        creator: r.created_by
-          ? {
-              id: r.created_by,
-              full_name:
-                nameMap.get(r.created_by) ?? profileMap.get(r.created_by)?.full_name ?? null,
-              email: profileMap.get(r.created_by)?.email ?? null,
-            }
-          : null,
-      })),
-      total: count ?? 0,
-      page: data.page,
-      page_size: data.page_size,
-    };
-  });
+        return {
+          rows: (rows ?? []).map((r) => ({
+            ...r,
+            client_name: r.client_id ? (clientMap.get(r.client_id) ?? null) : null,
+            vendor_name: r.vendor_id ? (vendorMap.get(r.vendor_id) ?? null) : null,
+            assignee: r.assigned_to
+              ? {
+                  id: r.assigned_to,
+                  full_name:
+                    nameMap.get(r.assigned_to) ?? profileMap.get(r.assigned_to)?.full_name ?? null,
+                  email: profileMap.get(r.assigned_to)?.email ?? null,
+                }
+              : null,
+            creator: r.created_by
+              ? {
+                  id: r.created_by,
+                  full_name:
+                    nameMap.get(r.created_by) ?? profileMap.get(r.created_by)?.full_name ?? null,
+                  email: profileMap.get(r.created_by)?.email ?? null,
+                }
+              : null,
+          })),
+          total: count ?? 0,
+          page: data.page,
+          page_size: data.page_size,
+        };
+      },
+    ),
+  );
 
 // ------------- get one -------------
 
 export const getRequirement = createServerFn({ method: "POST" })
   .middleware([requireRequirementsAccess, readOnlyServerFn])
   .validator((input: unknown) => z.object({ id: z.string() }).parse(input))
-  .handler(async ({ data, context }) => {
-    const { supabase } = context;
-    const { data: req, error } = await supabase
-      .from("requirements")
-      .select(REQUIREMENT_DETAIL_FIELDS)
-      .eq("id", data.id)
-      .maybeSingle();
+  .handler(async ({ data, context }) =>
+    cached(
+      {
+        tenantId: context.tenantId,
+        userId: context.userId,
+        name: `requirements:detail:${cacheKeyPart(data.id)}`,
+        ttlSeconds: REQUIREMENT_CACHE_TTL_SECONDS,
+      },
+      async () => {
+        const { supabase } = context;
+        const { data: req, error } = await supabase
+          .from("requirements")
+          .select(REQUIREMENT_DETAIL_FIELDS)
+          .eq("id", data.id)
+          .maybeSingle();
 
-    if (error) throw new Error(`Unable to load requirement: ${error.message}`);
-    if (!req) throw new Error("Requirement not found or access denied");
+        if (error) throw new Error(`Unable to load requirement: ${error.message}`);
+        if (!req) throw new Error("Requirement not found or access denied");
 
-    const [skills, client, vendor, profiles] = await Promise.all([
-      supabase
-        .from("requirement_skills")
-        .select("id, skill, is_mandatory")
-        .eq("requirement_id", data.id)
-        .order("is_mandatory", { ascending: false })
-        .order("skill"),
-      req.client_id
-        ? supabase.from("clients").select("id, name").eq("id", req.client_id).maybeSingle()
-        : Promise.resolve({ data: null, error: null }),
-      req.vendor_id
-        ? supabase.from("vendors").select("id, name").eq("id", req.vendor_id).maybeSingle()
-        : Promise.resolve({ data: null, error: null }),
-      supabase
-        .from("profiles")
-        .select("id, full_name, email")
-        .in("id", [req.assigned_to, req.created_by].filter(Boolean) as string[]),
-    ]);
+        const [skills, client, vendor, profiles] = await Promise.all([
+          supabase
+            .from("requirement_skills")
+            .select("id, skill, is_mandatory")
+            .eq("requirement_id", data.id)
+            .order("is_mandatory", { ascending: false })
+            .order("skill"),
+          req.client_id
+            ? supabase.from("clients").select("id, name").eq("id", req.client_id).maybeSingle()
+            : Promise.resolve({ data: null, error: null }),
+          req.vendor_id
+            ? supabase.from("vendors").select("id, name").eq("id", req.vendor_id).maybeSingle()
+            : Promise.resolve({ data: null, error: null }),
+          supabase
+            .from("profiles")
+            .select("id, full_name, email")
+            .in("id", [req.assigned_to, req.created_by].filter(Boolean) as string[]),
+        ]);
 
-    const profileMap = new Map(profiles.data?.map((p) => [p.id, p]));
-    const nameMap = await getTeamMemberNames(
-      supabase,
-      [req.assigned_to, req.created_by].filter(Boolean) as string[],
-    );
-    return {
-      ...req,
-      client_name: client.data?.name ?? null,
-      vendor_name: vendor.data?.name ?? null,
-      skills: skills.data ?? [],
-      client: client.data,
-      vendor: vendor.data,
-      assignee: req.assigned_to
-        ? {
-            id: req.assigned_to,
-            full_name:
-              nameMap.get(req.assigned_to) ?? profileMap.get(req.assigned_to)?.full_name ?? null,
-            email: profileMap.get(req.assigned_to)?.email ?? null,
-          }
-        : null,
-      creator: req.created_by
-        ? {
-            id: req.created_by,
-            full_name:
-              nameMap.get(req.created_by) ?? profileMap.get(req.created_by)?.full_name ?? null,
-            email: profileMap.get(req.created_by)?.email ?? null,
-          }
-        : null,
-    };
-  });
+        const profileMap = new Map(profiles.data?.map((p) => [p.id, p]));
+        const nameMap = await getTeamMemberNames(
+          supabase,
+          [req.assigned_to, req.created_by].filter(Boolean) as string[],
+        );
+        return {
+          ...req,
+          client_name: client.data?.name ?? null,
+          vendor_name: vendor.data?.name ?? null,
+          skills: skills.data ?? [],
+          client: client.data,
+          vendor: vendor.data,
+          assignee: req.assigned_to
+            ? {
+                id: req.assigned_to,
+                full_name:
+                  nameMap.get(req.assigned_to) ??
+                  profileMap.get(req.assigned_to)?.full_name ??
+                  null,
+                email: profileMap.get(req.assigned_to)?.email ?? null,
+              }
+            : null,
+          creator: req.created_by
+            ? {
+                id: req.created_by,
+                full_name:
+                  nameMap.get(req.created_by) ?? profileMap.get(req.created_by)?.full_name ?? null,
+                email: profileMap.get(req.created_by)?.email ?? null,
+              }
+            : null,
+        };
+      },
+    ),
+  );
 
 // ------------- create -------------
 

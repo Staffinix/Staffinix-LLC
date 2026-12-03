@@ -3,9 +3,11 @@ import test, { afterEach } from "node:test";
 
 import {
   cached,
+  cacheKeyPart,
   getCacheStats,
   invalidateTenantCache,
   isAllowedRedisUrl,
+  isAllowedUpstashUrl,
   setCacheStoreForTests,
   type CacheStore,
 } from "./cache.server.ts";
@@ -199,4 +201,22 @@ test("a hung Redis is skipped for later calls instead of delaying every request"
   assert.equal(await cached(scope, async () => "second"), "second");
   assert.ok(performance.now() - started < 100, "second call must not wait for Redis");
   assert.equal(reads, 1);
+});
+
+test("production Upstash must use HTTPS unless it is on loopback", () => {
+  assert.equal(isAllowedUpstashUrl("https://eu1-x.upstash.io", true), true);
+  assert.equal(isAllowedUpstashUrl("http://eu1-x.upstash.io", true), false);
+  assert.equal(isAllowedUpstashUrl("http://127.0.0.1:8079", true), true);
+  assert.equal(isAllowedUpstashUrl("http://eu1-x.upstash.io", false), true);
+  assert.equal(isAllowedUpstashUrl("rediss://eu1-x.upstash.io:6379", true), false);
+  assert.equal(isAllowedUpstashUrl("not a url", false), false);
+});
+
+test("key parts are fixed length, stable, and never contain the input", () => {
+  const filters = { search: "priya@example.com", page: 1 };
+  const part = cacheKeyPart(filters);
+  assert.match(part, /^[a-f0-9]{32}$/);
+  assert.equal(part, cacheKeyPart({ search: "priya@example.com", page: 1 }));
+  assert.notEqual(part, cacheKeyPart({ search: "priya@example.com", page: 2 }));
+  assert.ok(!part.includes("priya"));
 });

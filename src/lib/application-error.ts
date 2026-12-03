@@ -45,6 +45,8 @@ export function dependencyError(cause?: unknown): ApplicationError {
   return new ApplicationError("DEPENDENCY_ERROR", { cause });
 }
 
+const NOT_FOUND_MESSAGE = /^[A-Za-z][A-Za-z ]{0,40} not found( or access denied)?\.?$/;
+
 export function toApplicationError(error: unknown): ApplicationError {
   if (error instanceof ApplicationError) return error;
 
@@ -71,6 +73,12 @@ export function toApplicationError(error: unknown): ApplicationError {
     if (status != null && status >= 502 && status <= 504) {
       return new ApplicationError("DEPENDENCY_ERROR", { status, cause: error });
     }
+  }
+
+  // Handlers throw plain "X not found (or access denied)" errors for missing or hidden
+  // rows; report those as 404 with the same text instead of as a server failure.
+  if (error instanceof Error && NOT_FOUND_MESSAGE.test(error.message)) {
+    return new ApplicationError("NOT_FOUND", { message: error.message, cause: error });
   }
 
   return new ApplicationError("INTERNAL_ERROR", { cause: error });

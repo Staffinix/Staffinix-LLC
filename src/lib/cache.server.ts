@@ -1,8 +1,13 @@
 // Server-only Redis read cache. Never import from client code.
 //
-// Redis is an optimisation, never a dependency: when REDIS_URL is unset, the
+// Uses Upstash over REST when UPSTASH_REDIS_REST_URL/TOKEN (or Vercel's
+// KV_REST_API_URL/TOKEN) are set, otherwise a Redis server at REDIS_URL.
+//
+// Redis is an optimisation, never a dependency: when neither is set, the
 // connection is down, or a command is slow, callers get the loader's result
 // straight from the database.
+
+import { createHash } from "node:crypto";
 
 /** The three commands the cache needs; the real client and test fakes both satisfy it. */
 export interface CacheStore {
@@ -16,7 +21,10 @@ export interface CacheScope {
   /** Null (no tenant) disables caching for the call. */
   tenantId: string | null;
   userId: string;
-  /** Static label such as "dashboard:overview". Never put request data here. */
+  /**
+   * Static label such as "dashboard:overview". Never put raw request data here;
+   * use cacheKeyPart() for inputs that vary the result.
+   */
   name: string;
   ttlSeconds: number;
 }
@@ -58,7 +66,58 @@ export function isAllowedRedisUrl(value: string, production: boolean): boolean {
   return url.protocol === "redis:" && (!production || LOOPBACK_HOSTS.has(url.hostname));
 }
 
+/** Production must reach Upstash over HTTPS unless it is on the same host. */
+export function isAllowedUpstashUrl(value: string, production: boolean): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol === "https:") return true;
+  return url.protocol === "http:" && (!production || LOOPBACK_HOSTS.has(url.hostname));
+}
+
+/** Upstash REST settings, under either Upstash's own names or the Vercel integration's. */
+function upstashConfig(): { url: string; token: string } | null {
+  const url = (process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL)?.trim();
+  const token = (process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN)?.trim();
+  return url && token ? { url, token } : null;
+}
+
+// Upstash speaks HTTP, so serverless functions need no long-lived socket.
+async function connectUpstash(config: { url: string; token: string }): Promise<CacheStore | null> {
+  if (!isAllowedUpstashUrl(config.url, process.env.NODE_ENV === "production")) {
+    console.error("[cache] Upstash URL rejected: production requires https://");
+    return null;
+  }
+  try {
+    const { Redis } = await import("@upstash/redis");
+    const redis = new Redis({
+      url: config.url,
+      token: config.token,
+      // Entries are JSON strings we parse ourselves; the SDK must return them unchanged.
+      automaticDeserialization: false,
+      // A slow cache must fall back to the database, not retry behind the 250 ms budget.
+      retry: false,
+      enableTelemetry: false,
+    });
+    return {
+      isReady: true,
+      mGet: (keys) => redis.mget<(string | null)[]>(...keys),
+      set: (key, value, options) => redis.set(key, value, { ex: options.EX }),
+      incr: (key) => redis.incr(key),
+    };
+  } catch {
+    console.error("[cache] Upstash client failed to initialise");
+    return null;
+  }
+}
+
 async function connect(): Promise<CacheStore | null> {
+  const upstash = upstashConfig();
+  if (upstash) return connectUpstash(upstash);
+
   const url = process.env.REDIS_URL?.trim();
   if (!url) return null;
   if (!isAllowedRedisUrl(url, process.env.NODE_ENV === "production")) {
@@ -108,6 +167,10 @@ async function getUsableStore(): Promise<CacheStore | null> {
 
 function commandFailed(cooldownMs = FAILURE_COOLDOWN_MS): void {
   stats.errors += 1;
+  // Once per cooldown, so a wrong token or an outage is visible without flooding the logs.
+  if (Date.now() >= skipUntil) {
+    console.error(`[cache] command failed; using the database for ${cooldownMs / 1_000}s`);
+  }
   skipUntil = Math.max(skipUntil, Date.now() + cooldownMs);
 }
 
@@ -125,6 +188,11 @@ function record(name: string, result: "hit" | "miss" | "bypass"): void {
   else stats.bypassed += 1;
   // Fixed scalar fields only, so log-based metrics can compute the hit ratio.
   console.info(JSON.stringify({ event: "cache", name, result }));
+}
+
+/** A short, fixed-length key part for validated request input, so search text never lands in a key. */
+export function cacheKeyPart(input: unknown): string {
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex").slice(0, 32);
 }
 
 const epochKey = (tenantId: string) => `${KEY_PREFIX}:t:${tenantId}:epoch`;

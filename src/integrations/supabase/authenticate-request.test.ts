@@ -42,8 +42,7 @@ function stubSupabase(fixture: Fixture) {
     const resource = url.pathname.replace(/^\/(auth|rest)\/v1\//, "");
     calls.push(resource);
     inFlight += 1;
-    if (url.pathname.startsWith("/rest/"))
-      maxDatabaseInFlight = Math.max(maxDatabaseInFlight, inFlight);
+    maxDatabaseInFlight = Math.max(maxDatabaseInFlight, inFlight);
     await new Promise((resolve) => setTimeout(resolve, 5));
     inFlight -= 1;
 
@@ -92,7 +91,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-test("authenticates with one Auth call, then reads profile and roles in parallel", async () => {
+test("verifies the token and reads profile and roles in one parallel round trip", async () => {
   stubSupabase({ roles: [{ role: "recruiter" }] });
 
   const context = await authenticateRequest(request(token(USER_ID)));
@@ -102,8 +101,7 @@ test("authenticates with one Auth call, then reads profile and roles in parallel
   assert.equal(context.claims.sub, USER_ID);
   assert.deepEqual(context.access, { roles: ["recruiter"], platformRole: null });
   assert.deepEqual([...calls].sort(), ["platform_admins", "profiles", "user", "user_roles"]);
-  assert.equal(calls[0], "user", "the token must be verified before any database read");
-  assert.equal(maxDatabaseInFlight, 3, "profile and role reads must run concurrently");
+  assert.equal(maxDatabaseInFlight, 4, "Auth and the three reads must run concurrently");
 });
 
 test("rejects a token Supabase Auth does not accept", async () => {
@@ -111,7 +109,7 @@ test("rejects a token Supabase Auth does not accept", async () => {
   await assert.rejects(authenticateRequest(request(token(USER_ID))), {
     name: "UnauthorizedError",
   });
-  assert.deepEqual(calls, ["user"], "no database read after a rejected token");
+  // The parallel reads use the same token; PostgREST rejects it too, and nothing is returned.
 });
 
 test("rejects a token whose subject differs from the verified user", async () => {
@@ -159,4 +157,10 @@ test("an unreadable role list leaves access unknown so feature checks deny", asy
 test("decodes base64url JWT payloads including non-ASCII text", () => {
   const payload = { sub: USER_ID, name: "José Müller" };
   assert.deepEqual(decodeJwtPayload(`x.${base64Url(payload)}.y`), payload);
+});
+
+test("a token that cannot be decoded is rejected before any request", async () => {
+  stubSupabase({});
+  await assert.rejects(authenticateRequest(request("not-a-jwt")), { name: "UnauthorizedError" });
+  assert.deepEqual(calls, []);
 });
