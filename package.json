@@ -37,7 +37,7 @@
     "test:rag": "node --test --experimental-strip-types src/lib/rag.server.test.ts",
     "test:rag:integration": "node --experimental-strip-types scripts/smoke-rag.mts",
     "check:openrouter": "node scripts/check-openrouter-key.mjs",
-    "test:cache": "node --test --experimental-strip-types src/lib/cache.server.test.ts src/lib/read-only-server-fns.test.ts",
+    "test:cache": "node --test --experimental-strip-types src/lib/cache.server.test.ts src/lib/scheduled-task-guard.server.test.ts src/lib/read-only-server-fns.test.ts",
     "test:cache:integration": "node --experimental-strip-types scripts/smoke-redis.mts",
     "redis:up": "docker compose -f docker-compose.redis.yml up -d",
     "redis:down": "docker compose -f docker-compose.redis.yml down",
@@ -157,7 +157,9 @@
     "sharp": "0.35.5",
     "undici": "7.30.1",
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.1"
-    }
+      "minimatch": "11.0.10"
+    },
+    "cross-spawn": "7.1.2",
+    "ws": "8.23.1"
   }
 }

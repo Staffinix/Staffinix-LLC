@@ -1,4 +1,5 @@
 import { defineTask } from "nitro/task";
+import { scheduledTaskBlocked } from "@/lib/scheduled-task-guard.server";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { synchronizeEmailAccount } from "@/lib/email/sync-service.server";
 
@@ -10,6 +11,7 @@ export default defineTask({
     description: "Synchronize connected L4 recruiter email accounts",
   },
   async run() {
+    if (scheduledTaskBlocked("email-sync")) return { result: "skipped" };
     const { data: accounts, error } = await supabaseAdmin
       .from("email_accounts")
       .select("id, user_id, tenant_id")
