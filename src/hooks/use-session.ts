@@ -34,6 +34,7 @@ function useVerifiedSession() {
   useEffect(() => {
     let active = true;
     let revision = 0;
+    let verified = false;
 
     const synchronizeUser = async () => {
       const currentRevision = ++revision;
@@ -43,12 +44,21 @@ function useVerifiedSession() {
       } = await supabase.auth.getUser();
 
       if (!active || currentRevision !== revision) return;
+      verified = true;
       setUser(error ? null : verifiedUser);
       setReady(true);
       if (!error && verifiedUser) setSigningOut(false);
     };
 
     signOutListeners.add(setIsSigningOut);
+    // Show the app from the session stored in this browser at once, instead of
+    // waiting a round trip to Supabase Auth. getUser below still confirms it and
+    // signs the user out if it was revoked; every server request is verified too.
+    void supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!active || verified || !session?.user) return;
+      setUser(session.user);
+      setReady(true);
+    });
     void synchronizeUser();
 
     const { data } = supabase.auth.onAuthStateChange((event) => {
@@ -60,12 +70,8 @@ function useVerifiedSession() {
         return;
       }
 
-      if (
-        event === "SIGNED_IN" ||
-        event === "TOKEN_REFRESHED" ||
-        event === "USER_UPDATED" ||
-        event === "INITIAL_SESSION"
-      ) {
+      // INITIAL_SESSION is covered by the call above, so it is not verified twice.
+      if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "USER_UPDATED") {
         queueMicrotask(() => void synchronizeUser());
       }
     });
