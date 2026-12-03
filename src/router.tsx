@@ -12,7 +12,7 @@ const getCspNonce = createIsomorphicFn()
   );
 
 // Missing rows and denied access will not change on a retry, so show them at once.
-const FINAL_ERROR = /not found|access denied|not authorized|authentication|forbidden/i;
+const FINAL_ERROR = /not found|access denied|not authorized|authentication|forbidden|firewall/i;
 
 export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
   const message = error instanceof Error ? error.message : "";

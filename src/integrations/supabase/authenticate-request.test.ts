@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 
-import { authenticateRequest, decodeJwtPayload } from "./authenticate-request.ts";
+import {
+  authenticateRequest,
+  createSupabaseFetch,
+  decodeJwtPayload,
+} from "./authenticate-request.ts";
 
 const USER_ID = "11111111-1111-4111-8111-111111111111";
 const TENANT_ID = "22222222-2222-4222-8222-222222222222";
@@ -163,4 +167,23 @@ test("a token that cannot be decoded is rejected before any request", async () =
   stubSupabase({});
   await assert.rejects(authenticateRequest(request("not-a-jwt")), { name: "UnauthorizedError" });
   assert.deepEqual(calls, []);
+});
+
+test("a firewall HTML 403 becomes a JSON 400 the handlers can report", async () => {
+  globalThis.fetch = async () =>
+    new Response("<!DOCTYPE html><html>blocked</html>", {
+      status: 403,
+      headers: { "content-type": "text/html; charset=UTF-8" },
+    });
+  const response = await createSupabaseFetch("sb_publishable_test")("https://x.test/rest/v1/t");
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).message, /firewall/);
+
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ code: "42501" }), {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    });
+  const denied = await createSupabaseFetch("sb_publishable_test")("https://x.test/rest/v1/t");
+  assert.equal(denied.status, 403, "real permission errors pass through unchanged");
 });

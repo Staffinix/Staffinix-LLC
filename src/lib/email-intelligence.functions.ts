@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { quotePostgrestValue } from "@/lib/candidate-search";
 import { z } from "zod";
 import { requireEmailIntelligenceAccess } from "@/integrations/supabase/auth-middleware";
 import { readOnlyServerFn } from "@/integrations/supabase/auth-middleware";
@@ -131,11 +132,13 @@ export const getEmailDashboard = createServerFn({ method: "POST" })
       .order("received_at", { ascending: false })
       .range(from, to);
     if (data.search) {
-      const search = data.search.replace(/[,()%]/g, " ").trim();
-      if (search)
+      const search = data.search.trim();
+      if (search) {
+        const pattern = quotePostgrestValue(`%${search}%`);
         query = query.or(
-          `subject.ilike.%${search}%,sender_email.ilike.%${search}%,sender_name.ilike.%${search}%`,
+          ["subject", "sender_email", "sender_name"].map((c) => `${c}.ilike.${pattern}`).join(","),
         );
+      }
     }
     if (data.account_id) query = query.eq("email_account_id", data.account_id);
     if (data.rule_id) query = query.eq("matched_rule_id", data.rule_id);

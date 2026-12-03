@@ -5,7 +5,8 @@ const CANDIDATE_SEARCH_COLUMNS = [
   "primary_technology",
 ] as const;
 
-function quotePostgrestValue(value: string) {
+/** Quotes a value inside a PostgREST or() filter so commas, dots and parentheses stay literal. */
+export function quotePostgrestValue(value: string) {
   return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 

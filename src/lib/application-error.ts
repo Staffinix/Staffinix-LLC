@@ -45,6 +45,10 @@ export function dependencyError(cause?: unknown): ApplicationError {
   return new ApplicationError("DEPENDENCY_ERROR", { cause });
 }
 
+/** Shown when the database firewall rejects a request, usually SQL-like search text. */
+export const BLOCKED_REQUEST_MESSAGE =
+  "This search contains text the database firewall blocks, such as quotes or SQL keywords. Remove them and try again.";
+
 const NOT_FOUND_MESSAGE = /^[A-Za-z][A-Za-z ]{0,40} not found( or access denied)?\.?$/;
 
 export function toApplicationError(error: unknown): ApplicationError {
@@ -73,6 +77,13 @@ export function toApplicationError(error: unknown): ApplicationError {
     if (status != null && status >= 502 && status <= 504) {
       return new ApplicationError("DEPENDENCY_ERROR", { status, cause: error });
     }
+  }
+
+  if (error instanceof Error && error.message.includes(BLOCKED_REQUEST_MESSAGE)) {
+    return new ApplicationError("VALIDATION_ERROR", {
+      message: BLOCKED_REQUEST_MESSAGE,
+      cause: error,
+    });
   }
 
   // Handlers throw plain "X not found (or access denied)" errors for missing or hidden

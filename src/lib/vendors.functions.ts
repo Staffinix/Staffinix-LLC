@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { quotePostgrestValue } from "@/lib/candidate-search";
 import { requireVendorsAccess } from "@/integrations/supabase/auth-middleware";
 import { readOnlyServerFn } from "@/integrations/supabase/auth-middleware";
 import { z } from "zod";
@@ -36,8 +37,9 @@ export const listVendors = createServerFn({ method: "POST" })
       .order("created_at", { ascending: false })
       .range(from, to);
     if (data.search) {
-      const search = data.search.replace(/[,()%]/g, " ").trim();
+      const search = data.search.trim();
       if (search) {
+        const pattern = quotePostgrestValue(`%${search}%`);
         q = q.or(
           [
             "name",
@@ -50,7 +52,7 @@ export const listVendors = createServerFn({ method: "POST" })
             "state",
             "country",
           ]
-            .map((field) => `${field}.ilike.%${search}%`)
+            .map((field) => `${field}.ilike.${pattern}`)
             .join(","),
         );
       }

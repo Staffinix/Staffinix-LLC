@@ -4,6 +4,7 @@ import type { Database } from "./types";
 import { extractAccessToken, UnauthorizedError } from "./auth-header.ts";
 import { assertPublishableSupabaseKey, isOpaquePublishableKey } from "./api-key-safety.ts";
 import { ForbiddenError } from "../../lib/authorization-policy.ts";
+import { BLOCKED_REQUEST_MESSAGE } from "../../lib/application-error.ts";
 import { setAuthenticatedRequestContext } from "../../lib/request-observability.ts";
 import { isAllowedWorkEmail, parseEmailPolicyList } from "../../lib/work-email-policy.ts";
 
@@ -40,8 +41,8 @@ function getSupabaseConfig() {
  * `Authorization: Bearer <publishable-key>`. It does not authenticate the user;
  * the user's access token travels separately in the Authorization header.
  */
-function createSupabaseFetch(supabaseKey: string): typeof fetch {
-  return (input, init) => {
+export function createSupabaseFetch(supabaseKey: string): typeof fetch {
+  return async (input, init) => {
     const headers = new Headers(
       typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined,
     );
@@ -61,7 +62,24 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
 
     headers.set("apikey", supabaseKey);
 
-    return fetch(input, { ...init, headers });
+    const response = await fetch(input, { ...init, headers });
+    // Supabase's firewall answers SQL-like input with a 403 HTML page before the
+    // database sees it. Report it as a JSON error the handlers turn into a 400.
+    if (
+      response.status === 403 &&
+      response.headers.get("content-type")?.toLowerCase().includes("text/html")
+    ) {
+      return new Response(
+        JSON.stringify({
+          code: "BLOCKED",
+          message: BLOCKED_REQUEST_MESSAGE,
+          details: null,
+          hint: null,
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    }
+    return response;
   };
 }
 

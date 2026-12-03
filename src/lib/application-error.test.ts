@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  BLOCKED_REQUEST_MESSAGE,
   ApplicationError,
   dependencyError,
   serializeApplicationError,
@@ -60,4 +61,13 @@ test("missing-row messages become 404 and keep their text; other errors stay 500
   ]) {
     assert.equal(toApplicationError(new Error(message)).code, "INTERNAL_ERROR", message);
   }
+});
+
+test("a database firewall block becomes a 400 with a clear message", () => {
+  const mapped = toApplicationError(
+    new Error(`Unable to load requirements: ${BLOCKED_REQUEST_MESSAGE}`),
+  );
+  assert.equal(mapped.code, "VALIDATION_ERROR");
+  assert.equal(mapped.status, 400);
+  assert.equal(mapped.message, BLOCKED_REQUEST_MESSAGE);
 });
