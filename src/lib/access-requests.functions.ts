@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { invalidateTenantCache } from "@/lib/cache.server";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { AccessRequestInputSchema } from "@/lib/access-request-tiers";
@@ -134,5 +135,13 @@ export const reviewAccessRequest = createServerFn({ method: "POST" })
 
     const row = rows?.[0];
     if (!row) throw new Error("This request is no longer pending.");
+
+    // The requester's company is not the reviewer's, so clear it explicitly.
+    const { data: request } = await context.supabase
+      .from("platform_access_requests")
+      .select("tenant_id")
+      .eq("id", data.id)
+      .maybeSingle();
+    await invalidateTenantCache(request?.tenant_id ?? null);
     return row;
   });

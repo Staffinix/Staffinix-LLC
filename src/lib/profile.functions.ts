@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { AUTH_DISPLAY_CACHE_TTL_SECONDS, cached } from "@/lib/cache.server";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { serverFunctionAuth } from "@/integrations/supabase/server-function-auth";
 import { z } from "zod";
@@ -8,74 +9,86 @@ import { resolveProfileAvatarUrl } from "@/lib/profile-avatar.server";
 
 export const getMyProfile = createServerFn({ method: "GET" })
   .middleware([serverFunctionAuth, requireSupabaseAuth])
-  .handler(async ({ context }) => {
-    const { supabase, userId, claims } = context;
-    const { data: profile, error } = await supabase
-      .from("profiles")
-      .select("id, full_name, email, phone, avatar_url, tenant_id, is_active")
-      .eq("id", userId)
-      .maybeSingle();
-    if (error) throw new Error("Unable to load the authenticated profile.");
-    if (!profile?.is_active) throw new Error("Account is inactive or unavailable");
-
-    const [{ data: rolesData, error: rolesErr }, { data: platform, error: platformError }] =
-      await Promise.all([
-        supabase.from("user_roles").select("role").eq("user_id", userId),
-        supabase.from("platform_admins").select("role").eq("user_id", userId).maybeSingle(),
-      ]);
-
-    if (rolesErr) throw new Error("Unable to load assigned roles.");
-    if (platformError) throw new Error("Unable to load platform membership.");
-
-    const userEmail =
-      profile.email || context.user?.email || (claims.email as string | undefined) || null;
-
-    const userFullName =
-      profile.full_name ||
-      (context.user?.user_metadata?.full_name as string | undefined) ||
-      (context.user?.user_metadata?.name as string | undefined) ||
-      (userEmail
-        ? userEmail
-            .split("@")[0]
-            .replace(/[._-]/g, " ")
-            .replace(/\b\w/g, (c) => c.toUpperCase())
-        : "User");
-
-    const storedAvatarUrl =
-      profile.avatar_url ||
-      (context.user?.user_metadata?.avatar_url as string | undefined) ||
-      (context.user?.user_metadata?.picture as string | undefined) ||
-      null;
-    const userAvatarUrl = await resolveProfileAvatarUrl(supabase, storedAvatarUrl);
-
-    const userPhone =
-      profile.phone ||
-      context.user?.phone ||
-      (context.user?.user_metadata?.phone as string | undefined) ||
-      null;
-
-    const roles = (rolesData ?? []).map((row) => row.role);
-    const platformRole = platform?.role ?? null;
-    const resolvedLevel = getAssignedRoleLevel(roles, platformRole);
-
-    return {
-      profile: {
-        id: profile.id,
-        full_name: userFullName,
-        email: userEmail,
-        phone: userPhone,
-        avatar_url: userAvatarUrl,
+  .handler(async ({ context }) =>
+    // Display data only: every request still checks the token, active status and
+    // roles in authenticateRequest, so a cached entry never grants access.
+    cached(
+      {
+        tenantId: context.tenantId,
+        userId: context.userId,
+        name: "auth:my-profile",
+        ttlSeconds: AUTH_DISPLAY_CACHE_TTL_SECONDS,
       },
-      roles,
-      email: userEmail,
-      userId,
-      tenantId: profile.tenant_id,
-      platformRole,
-      isPlatformStaff: platformRole !== null,
-      level: resolvedLevel,
-      roleTitle: getAssignedRoleLabel(roles, platformRole),
-    };
-  });
+      async () => {
+        const { supabase, userId, claims } = context;
+        const { data: profile, error } = await supabase
+          .from("profiles")
+          .select("id, full_name, email, phone, avatar_url, tenant_id, is_active")
+          .eq("id", userId)
+          .maybeSingle();
+        if (error) throw new Error("Unable to load the authenticated profile.");
+        if (!profile?.is_active) throw new Error("Account is inactive or unavailable");
+
+        const [{ data: rolesData, error: rolesErr }, { data: platform, error: platformError }] =
+          await Promise.all([
+            supabase.from("user_roles").select("role").eq("user_id", userId),
+            supabase.from("platform_admins").select("role").eq("user_id", userId).maybeSingle(),
+          ]);
+
+        if (rolesErr) throw new Error("Unable to load assigned roles.");
+        if (platformError) throw new Error("Unable to load platform membership.");
+
+        const userEmail =
+          profile.email || context.user?.email || (claims.email as string | undefined) || null;
+
+        const userFullName =
+          profile.full_name ||
+          (context.user?.user_metadata?.full_name as string | undefined) ||
+          (context.user?.user_metadata?.name as string | undefined) ||
+          (userEmail
+            ? userEmail
+                .split("@")[0]
+                .replace(/[._-]/g, " ")
+                .replace(/\b\w/g, (c) => c.toUpperCase())
+            : "User");
+
+        const storedAvatarUrl =
+          profile.avatar_url ||
+          (context.user?.user_metadata?.avatar_url as string | undefined) ||
+          (context.user?.user_metadata?.picture as string | undefined) ||
+          null;
+        const userAvatarUrl = await resolveProfileAvatarUrl(supabase, storedAvatarUrl);
+
+        const userPhone =
+          profile.phone ||
+          context.user?.phone ||
+          (context.user?.user_metadata?.phone as string | undefined) ||
+          null;
+
+        const roles = (rolesData ?? []).map((row) => row.role);
+        const platformRole = platform?.role ?? null;
+        const resolvedLevel = getAssignedRoleLevel(roles, platformRole);
+
+        return {
+          profile: {
+            id: profile.id,
+            full_name: userFullName,
+            email: userEmail,
+            phone: userPhone,
+            avatar_url: userAvatarUrl,
+          },
+          roles,
+          email: userEmail,
+          userId,
+          tenantId: profile.tenant_id,
+          platformRole,
+          isPlatformStaff: platformRole !== null,
+          level: resolvedLevel,
+          roleTitle: getAssignedRoleLabel(roles, platformRole),
+        };
+      },
+    ),
+  );
 
 const UpdateProfileSchema = z
   .object({

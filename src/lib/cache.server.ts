@@ -33,6 +33,8 @@ const KEY_PREFIX = "sx:v1";
 const COMMAND_TIMEOUT_MS = 250;
 /** Upper bound for any entry, and how long a missed invalidation could leave stale data. */
 const MAX_TTL_SECONDS = 60;
+/** Profile and company display data loaded on every page. */
+export const AUTH_DISPLAY_CACHE_TTL_SECONDS = 30;
 /** After a failed command, skip Redis this long instead of making every request wait. */
 const FAILURE_COOLDOWN_MS = 5_000;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);

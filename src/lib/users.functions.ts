@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { invalidateTenantCache } from "@/lib/cache.server";
 import { z } from "zod";
 import { requireUsersAccess } from "@/integrations/supabase/auth-middleware";
 import type { SupabaseAuthContext } from "@/integrations/supabase/auth-middleware";
@@ -193,6 +194,8 @@ export const updateUserRole = createServerFn({ method: "POST" })
       _role: data.role,
     });
     if (error) throw new Error("Failed to update user role.");
+    // The target can belong to another company than the admin making the change.
+    await invalidateTenantCache(target.tenantId);
     return { ok: true };
   });
 
@@ -226,5 +229,6 @@ export const setUserActive = createServerFn({ method: "POST" })
     });
     if (authError) throw new Error("Failed to update user authentication status.");
 
+    await invalidateTenantCache(target.tenantId);
     return { ok: true };
   });

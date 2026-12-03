@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { AUTH_DISPLAY_CACHE_TTL_SECONDS, cached, invalidateTenantCache } from "@/lib/cache.server";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { z } from "zod";
 import { isSafeHttpUrl } from "@/lib/safe-url";
@@ -6,42 +7,54 @@ import { isSafeHttpUrl } from "@/lib/safe-url";
 /** Level 1 + Level 2 tenancy context for the signed-in user. */
 export const getTenancy = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
-  .handler(async ({ context }) => {
-    const { supabase, userId } = context;
-    const { data: profile, error: profileError } = await supabase
-      .from("profiles")
-      .select("id, tenant_id, full_name, email, is_active")
-      .eq("id", userId)
-      .maybeSingle();
-    if (profileError) throw new Error(`Failed to load profile: ${profileError.message}`);
-    if (!profile?.is_active) throw new Error("Account is inactive or unavailable");
+  .handler(async ({ context }) =>
+    // Display data only; authenticateRequest checks access on every request.
+    cached(
+      {
+        tenantId: context.tenantId,
+        userId: context.userId,
+        name: "auth:tenancy",
+        ttlSeconds: AUTH_DISPLAY_CACHE_TTL_SECONDS,
+      },
+      async () => {
+        const { supabase, userId } = context;
+        const { data: profile, error: profileError } = await supabase
+          .from("profiles")
+          .select("id, tenant_id, full_name, email, is_active")
+          .eq("id", userId)
+          .maybeSingle();
+        if (profileError) throw new Error(`Failed to load profile: ${profileError.message}`);
+        if (!profile?.is_active) throw new Error("Account is inactive or unavailable");
 
-    const [{ data: platform, error: platformError }, { data: roles, error: rolesError }] =
-      await Promise.all([
-        supabase.from("platform_admins").select("role").eq("user_id", userId).maybeSingle(),
-        supabase.from("user_roles").select("role").eq("user_id", userId),
-      ]);
-    if (platformError) throw new Error(`Failed to load platform role: ${platformError.message}`);
-    if (rolesError) throw new Error(`Failed to load roles: ${rolesError.message}`);
+        const [{ data: platform, error: platformError }, { data: roles, error: rolesError }] =
+          await Promise.all([
+            supabase.from("platform_admins").select("role").eq("user_id", userId).maybeSingle(),
+            supabase.from("user_roles").select("role").eq("user_id", userId),
+          ]);
+        if (platformError)
+          throw new Error(`Failed to load platform role: ${platformError.message}`);
+        if (rolesError) throw new Error(`Failed to load roles: ${rolesError.message}`);
 
-    let tenant = null;
-    if (profile.tenant_id) {
-      const { data, error } = await supabase
-        .from("tenants")
-        .select("id, name, slug, plan, status, logo_url")
-        .eq("id", profile.tenant_id)
-        .maybeSingle();
-      if (error) throw new Error(`Failed to load tenant: ${error.message}`);
-      tenant = data;
-    }
+        let tenant = null;
+        if (profile.tenant_id) {
+          const { data, error } = await supabase
+            .from("tenants")
+            .select("id, name, slug, plan, status, logo_url")
+            .eq("id", profile.tenant_id)
+            .maybeSingle();
+          if (error) throw new Error(`Failed to load tenant: ${error.message}`);
+          tenant = data;
+        }
 
-    return {
-      tenant,
-      platformRole: platform?.role ?? null,
-      isPlatformStaff: Boolean(platform?.role),
-      roles: (roles ?? []).map((role) => role.role),
-    };
-  });
+        return {
+          tenant,
+          platformRole: platform?.role ?? null,
+          isPlatformStaff: Boolean(platform?.role),
+          roles: (roles ?? []).map((role) => role.role),
+        };
+      },
+    ),
+  );
 
 /* ------------------------- LEVEL 1: PLATFORM ------------------------- */
 
@@ -186,6 +199,8 @@ export const updateTenant = createServerFn({ method: "POST" })
       .select(TENANT_REGISTRATION_FIELDS)
       .maybeSingle();
     if (error) throw new Error(error.message);
+    // A platform admin edits another company, so its cache is not the caller's.
+    await invalidateTenantCache(data.id);
 
     const { writeAudit } = await import("@/lib/audit.server");
     await writeAudit({
